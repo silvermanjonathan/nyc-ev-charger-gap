@@ -3,8 +3,11 @@
 Run from the repo folder:  python -m pytest -q
 """
 import csv
+import inspect
 import json
 import sqlite3
+
+import pytest
 
 import agent_tools
 import evaluate
@@ -140,3 +143,104 @@ def test_every_tool_definition_has_a_function():
     # A tool Foundry knows about but this script can't run would crash ask_agent.py.
     defined = {tool.name for tool in agent_tools.TOOL_DEFINITIONS}
     assert defined == set(agent_tools.TOOL_FUNCTIONS)
+
+
+# ---------- board_requests ----------
+
+EV_TEXT = "Create electric car charging stations within CB5"          # hand label: ev_charging
+GARAGE_TEXT = next(r["explanation"] for r in read_hand_check() if r["item"] == "5")  # parking_or_curb
+
+
+@pytest.fixture
+def register(tmp_path, monkeypatch):
+    """A tiny register and label file. The model calls three texts ev_charging; one is confirmed."""
+    transport = "Other transportation infrastructure requests"
+    rows = [  # publication, borough, board, tracking code, request, explanation, agency, response, label, flag
+        ["20230112", "3", "5", "A1", transport, EV_TEXT, "DOT", "No", "ev_charging", "no"],
+        ["20230630", "3", "05", "A1", transport, EV_TEXT, "DOT", "No", "ev_charging", "no"],
+        ["20270217", "3", "05", "A2", transport, EV_TEXT, "DOT", "First answer", "ev_charging", "no"],
+        ["20260630", "3", "05", "A2", transport, EV_TEXT, "DOT", "Final answer", "ev_charging", "no"],
+        ["20220216", "1", "7", "B1", transport, GARAGE_TEXT, "DOT", "No", "ev_charging", "yes"],
+        ["20260630", "1", "07", "B2", "Other", "Never hand-checked chargers", "DOT", "No", "ev_charging", "no"],
+        ["20260630", "1", "07", "B3", "Other", "Blocked text", "DOE", "No", "", ""],
+        ["20260630", "2", "01", "C1", "Other", "Cut truck idling", "DEP", "Yes", "clean_air", "no"],
+    ]
+    raw, labels = tmp_path / "register.csv", tmp_path / "all.csv"
+    with open(raw, "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows([["Publication", "Borough", "Community Board", "Tracking  Code ", "Request ",
+                                  "Explanation ", "Responsible Agency", "Response"], *[r[:8] for r in rows]])
+    with open(labels, "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows([["publication", "tracking_code", "pred_label", "pred_parking_concern"],
+                                 *[[r[0], r[3], r[8], r[9]] for r in rows]])
+    monkeypatch.setattr(agent_tools.classify, "RAW_PATH", raw)
+    monkeypatch.setattr(agent_tools, "LABELS_PATH", labels)
+    agent_tools.all_requests.cache_clear()
+    yield
+    agent_tools.all_requests.cache_clear()
+
+
+def find(**filters):
+    every = dict.fromkeys(["district", "borough", "label", "fiscal_year", "parking_concern"], "")
+    return agent_tools.board_requests(**{**every, **filters})
+
+
+def test_only_hand_checked_texts_are_served_as_ev(register):
+    result = find(label="ev_charging")
+    assert [r["text"] for r in result["requests"]] == [EV_TEXT]
+    assert result["requests"][0]["label_from"] == "hand-checked"
+    assert result["source"] and result["as_of"] and not result["error"]
+
+
+def test_a_hand_label_replaces_the_models_and_an_unchecked_ev_label_is_withheld(register):
+    labels = {r["text"]: (r["label"], r["label_from"]) for r in find(borough="Bronx")["requests"]}
+    assert labels == {agent_tools.classify.normalize(GARAGE_TEXT): ("parking_or_curb", "hand-checked"),
+                      "Never hand-checked chargers": ("unlabeled", "none"),
+                      "Blocked text": ("unlabeled", "none")}
+
+
+def test_final_label_for_every_hand_checked_text():
+    # The real label file: the model's 27 ev_charging texts come out as 12, and none of the other 15 do.
+    hand = agent_tools.read_hand_labels(agent_tools.HAND_CHECK_PATH)
+    served = [agent_tools.final_label(agent_tools.classify.model_input(r["request"], r["explanation"]),
+                                      r["model_label"], r["model_parking_concern"], hand)[0]
+              for r in read_hand_check() if r["model_label"] == "ev_charging"]
+    assert len(served) == 27 and served.count("ev_charging") == 12
+
+
+def test_repeated_text_is_shown_once_with_every_year_and_responses_by_publication(register):
+    [request] = find(district="105")["requests"]
+    assert request["fiscal_years"] == ["2024", "2027"]
+    # 20270217 is a misdated February 2026 publication, so it comes before 20260630.
+    assert [(r["publications"], r["response"]) for r in request["responses"]] == [
+        (["20230112", "20230630"], "No"), (["20270217"], "First answer"), (["20260630"], "Final answer")]
+
+
+def test_fiscal_year_filter_keeps_only_that_years_responses(register):
+    [request] = find(district="105", fiscal_year="2024")["requests"]
+    assert [r["publications"] for r in request["responses"]] == [["20230112", "20230630"]]
+    assert request["fiscal_years"] == ["2024", "2027"]  # still every year the text appeared
+    assert find(district="105", fiscal_year="2025")["matching_texts"] == 0
+
+
+def test_districts_use_the_citys_codes_not_the_registers(register):
+    # The register calls the Bronx 1, Brooklyn 2 and Manhattan 3.
+    assert {r["borough"] for r in find(district="207")["requests"]} == {"Bronx"}
+    assert {r["borough"] for r in find(district="301")["requests"]} == {"Brooklyn"}
+    assert {r["borough"] for r in find(district="105")["requests"]} == {"Manhattan"}
+
+
+def test_parking_filter_and_unknown_district(register):
+    assert [r["district"] for r in find(parking_concern="yes")["requests"]] == ["207"]
+    assert "107" in find(district="107")["error"]
+
+
+def test_long_lists_are_cut_and_say_so(register, monkeypatch):
+    monkeypatch.setattr(agent_tools, "MAX_REQUESTS", 1)
+    result = find(borough="Bronx")
+    assert (result["matching_texts"], result["returned_texts"], len(result["requests"])) == (3, 1, 1)
+
+
+def test_board_requests_definition_matches_the_function():
+    schema = agent_tools.board_requests_tool.parameters
+    args = inspect.signature(agent_tools.board_requests).parameters
+    assert list(args) == list(schema["properties"]) == schema["required"]
