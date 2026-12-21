@@ -13,7 +13,7 @@ from azure.ai.projects.models import FunctionTool
 
 import classify
 
-WRITTEN_ON = "2026-11-08"  # the date describe_data's text was last checked against the handoff
+WRITTEN_ON = "2026-12-21"  # the date describe_data's text was last checked against the handoff
 
 # Every entry in SOURCES has exactly these fields (tests/test_agent_tools.py checks it).
 SOURCE_FIELDS = {"name", "tool", "what_it_is", "dataset", "as_of", "geography", "known_limits", "tool_status"}
@@ -22,8 +22,13 @@ SOURCE_FIELDS = {"name", "tool", "what_it_is", "dataset", "as_of", "geography", 
 # "34 and then 35" into "35 of 35"; a test checks these numbers against the files in results/.
 DEV_SET_CHECK = ("Prompt v2 on the 35 hand-labeled dev requests (Nov 5, 2026): labels 34 of 35 right in "
                  "the first run, 35 of 35 in the rerun; parking flags 35 of 35 both times.")
-PIPELINE_STATUS = ("The labeling pipeline has run only on the 35 dev requests; "
-                   "the full requests file hasn't been labeled yet.")
+PIPELINE_STATUS = ("The labeling pipeline has run on the full requests file (95,389 rows, finished "
+                   "Nov 11, 2026). One text (6 rows) has no label: Azure's content filter blocked it.")
+# The Dec 21 hand-check: Jonathan labeled 37 texts without seeing the model's answers. A test
+# checks these numbers against labels/hand_check_labels.csv.
+HAND_CHECK = ("Hand-check of the full run (Dec 21, 2026): 12 of the 27 distinct texts the model labeled "
+              "ev_charging really ask for EV charging for road vehicles (44%), so a model's ev_charging "
+              "label needs a person's check. None of 10 other texts picked by keyword was a missed EV request.")
 
 SOURCES = [
     {
@@ -48,8 +53,7 @@ SOURCES = [
             "Latitude, longitude and NTA are wrong for Manhattan, Brooklyn and the Bronx, so there are "
             "no answers by neighborhood or coordinates.",
         ],
-        "tool_status": "Not built: requests can't be searched or quoted yet. Labels exist only for "
-        "the 35 hand-labeled dev requests; the full labeling run hasn't been done.",
+        "tool_status": "Not built: requests can't be searched or quoted yet. The labels it needs are ready.",
     },
     {
         "name": "Public chargers",
@@ -116,6 +120,7 @@ SOURCES = [
         "geography": "One request at a time; no geography.",
         "known_limits": [
             DEV_SET_CHECK + " 35 requests is a small test.",
+            HAND_CHECK,
             "A model's label, not a person's.",
             "Tested only on requests that came with the board's explanation; text pasted without "
             "its request category hasn't been tested.",
@@ -188,6 +193,7 @@ def classify_request(explanation: str, request_category: str) -> dict:
         "from_cache": result["from_cache"],
         "error": result["error"],
         "dev_set_check": DEV_SET_CHECK,
+        "hand_check": HAND_CHECK,
         "pipeline_status": PIPELINE_STATUS,
     }
 

@@ -2,6 +2,7 @@
 
 Run from the repo folder:  python -m pytest -q
 """
+import csv
 import json
 import sqlite3
 
@@ -112,8 +113,27 @@ def test_both_tools_give_the_same_dev_set_check(monkeypatch):
     result = agent_tools.classify_request("We need EV chargers on our streets.", "")
     assert result["dev_set_check"] == agent_tools.DEV_SET_CHECK
     assert result["pipeline_status"] == agent_tools.PIPELINE_STATUS
+    assert result["hand_check"] == agent_tools.HAND_CHECK
     classifier = next(s for s in agent_tools.SOURCES if s["tool"] == "classify_request")
     assert classifier["known_limits"][0].startswith(agent_tools.DEV_SET_CHECK)
+    assert agent_tools.HAND_CHECK in classifier["known_limits"]
+
+
+def read_hand_check():
+    with open(agent_tools.classify.ROOT / "labels" / "hand_check_labels.csv", newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def test_hand_check_text_agrees_with_the_saved_labels():
+    rows = read_hand_check()
+    model_ev = [r for r in rows if r["model_label"] == "ev_charging"]
+    right = [r for r in model_ev if r["label"] == "ev_charging"]
+    others = [r for r in rows if r["model_label"] != "ev_charging"]
+    missed = [r for r in others if r["label"] == "ev_charging"]
+    assert (len(rows), len(model_ev), len(right), len(others), len(missed)) == (37, 27, 12, 10, 0)
+    assert "12 of the 27 distinct texts" in agent_tools.HAND_CHECK
+    assert f"({len(right) / len(model_ev):.0%})" in agent_tools.HAND_CHECK
+    assert "None of 10 other texts" in agent_tools.HAND_CHECK
 
 
 def test_every_tool_definition_has_a_function():
