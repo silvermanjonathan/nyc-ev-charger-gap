@@ -247,3 +247,77 @@ def test_board_requests_definition_matches_the_function():
     schema = agent_tools.board_requests_tool.parameters
     args = inspect.signature(agent_tools.board_requests).parameters
     assert list(args) == list(schema["properties"]) == schema["required"]
+
+
+# ---------- public_chargers ----------
+
+def square(code, west):
+    """A one-degree-square district, with its west edge at the given longitude."""
+    ring = [[west, 40], [west + 1, 40], [west + 1, 41], [west, 41], [west, 40]]
+    return {"type": "Feature", "properties": {"boro_cd": code},
+            "geometry": {"type": "MultiPolygon", "coordinates": [[ring]]}}
+
+
+def station(longitude, level2=None, dc_fast=None, status="E", access="public", zip_code="10001"):
+    return {"longitude": longitude, "latitude": 40.5, "zip": zip_code, "status_code": status,
+            "access_code": access, "ev_level2_evse_num": level2, "ev_dc_fast_num": dc_fast}
+
+
+@pytest.fixture
+def charger_files(tmp_path, monkeypatch):
+    """Four districts and a park side by side. 206 has no public ports."""
+    boundaries = {"features": [square("101", 0), square("102", 1), square("205", 2), square("206", 3),
+                               square("164", 4)]}
+    stations = {"fuel_stations": [
+        station(0.5, level2=4), station(0.5, level2=2, dc_fast=3),
+        station(1.0, dc_fast=1),                       # on the edge 101 and 102 share
+        station(1.5, level2=5),
+        station(2.5, level2=20, status="P"), station(2.5, level2=6, status="T"), station(2.5, level2=1),
+        station(3.5, level2=8, access="private"),
+        station(4.5, dc_fast=7),                       # the park
+        station(-0.001, level2=9),                     # on a pier, just past the shoreline of 101
+        station(-0.001, level2=50, zip_code="11581"),  # just over the city line
+        station(-0.5, level2=60),                      # a city ZIP, but nowhere near the city
+    ]}
+    monkeypatch.setattr(agent_tools.chargers, "DATA_DIR", tmp_path)
+    agent_tools.chargers.stations_path().write_text(json.dumps(stations), encoding="utf-8")
+    agent_tools.chargers.boundaries_path().write_text(json.dumps(boundaries), encoding="utf-8")
+    agent_tools.charger_counts.cache_clear()
+    yield
+    agent_tools.charger_counts.cache_clear()
+
+
+def test_each_station_counts_once_in_the_district_it_stands_in(charger_files):
+    result = agent_tools.public_chargers("", "")
+    ports = {row["district"]: (row["level2_ports"], row["dc_fast_ports"]) for row in result["districts"]}
+    # 101 has its own 6 + 3, the shared-edge station's 1 and the pier's 9.
+    assert ports == {"101": (15, 4), "102": (5, 0), "205": (1, 0), "206": (0, 0)}
+    assert result["parks_and_airports"]["ports"] == 7
+    assert result["source"] and result["as_of"] and not result["error"]
+
+
+def test_closed_planned_and_private_ports_stay_out_of_the_total(charger_files):
+    [row] = agent_tools.public_chargers("205", "")["districts"]
+    assert (row["ports"], row["ports_planned"], row["ports_temporarily_closed"]) == (1, 20, 6)
+    [row] = agent_tools.public_chargers("206", "")["districts"]  # only a private station
+    assert row["ports"] == row["listings"] == 0
+
+
+def test_borough_totals_add_up_the_districts(charger_files):
+    result = agent_tools.public_chargers("", "Manhattan")
+    assert [row["district"] for row in result["districts"]] == ["101", "102"]
+    assert result["borough_totals"]["Manhattan"]["ports"] == 24
+    everything = agent_tools.public_chargers("", "")
+    assert set(everything["borough_totals"]) == {"Manhattan", "Bronx"}
+    assert everything["all_districts_total"]["ports"] == 25  # the park's 7 aren't in it
+
+
+def test_public_chargers_rejects_a_park_and_a_district_in_the_wrong_borough(charger_files):
+    assert "164" in agent_tools.public_chargers("164", "")["error"]
+    assert "isn't in Bronx" in agent_tools.public_chargers("101", "Bronx")["error"]
+
+
+def test_public_chargers_definition_matches_the_function():
+    schema = agent_tools.public_chargers_tool.parameters
+    args = inspect.signature(agent_tools.public_chargers).parameters
+    assert list(args) == list(schema["properties"]) == schema["required"]

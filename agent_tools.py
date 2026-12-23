@@ -5,8 +5,8 @@ Each tool has two halves:
 - a FunctionTool, which tells the agent the function's name, what it does,
   and its arguments. create_agent.py sends these to Foundry.
 
-Built so far: describe_data, classify_request and board_requests. The other four tools in the
-agent spec get added here, one at a time, as their data is ready.
+Built so far: describe_data, classify_request, board_requests and public_chargers. The other
+three tools in the agent spec get added here, one at a time, as their data is ready.
 """
 
 import csv
@@ -14,6 +14,7 @@ import functools
 
 from azure.ai.projects.models import FunctionTool
 
+import chargers
 import classify
 
 WRITTEN_ON = "2026-12-22"  # the date describe_data's text was last checked against the handoff
@@ -34,6 +35,22 @@ HAND_CHECK = ("Hand-check of the full run (Dec 21, 2026): 12 of the 27 distinct 
               "label needs a person's check. The 12 are a count across all fiscal years (they appear in "
               "FY2023-FY2027, from 9 districts); FY2027 alone has 6 of them, from 6 districts. "
               "None of 10 other texts picked by keyword was a missed EV request.")
+
+CHARGERS_DATASET = ("US DOE Alternative Fuels Data Center (AFDC) station locator, electric stations in "
+                    "New York State")
+CHARGERS_AS_OF = f"Downloaded {chargers.SNAPSHOT:%b %-d, %Y}"
+# Checked against the Dec 22, 2026 download.
+CHARGERS_LIMITS = [
+    "Compare districts by ports, not listings: one site can have a listing for each charger (one "
+    "Queens address has 21) or a single listing for all of them.",
+    "Public means AFDC lists it as public. Many are in pay garages, where drivers may also pay to "
+    "park, and some are at apartment buildings.",
+    "Many ports have only a Tesla connector, so not every EV can use every port.",
+    "Ports that are planned or temporarily closed are counted separately, not in the totals. "
+    "Private stations are left out.",
+    "Ports in large parks and airports are outside every community district, so they're in no "
+    "district's or borough's count.",
+]
 
 SOURCES = [
     {
@@ -70,17 +87,18 @@ SOURCES = [
     {
         "name": "Public chargers",
         "tool": "public_chargers",
-        "what_it_is": "Public charging stations and ports by level (Level 2, DC fast) per district.",
-        "dataset": "US DOE Alternative Fuels Data Center station locator; NYC PlugNYC municipal "
-        "lots and garages, NYC Open Data kj7g-u4gp",
-        "as_of": "PlugNYC updated Sep 9, 2026; AFDC not recorded yet",
-        "geography": "Station locations, to be placed in community districts by point-in-polygon "
-        "on the district boundary file (5crt-au7u).",
-        "known_limits": [
-            "Not checked whether PlugNYC sites are already in AFDC (possible double counting).",
-            "Not checked whether kj7g-u4gp has charger usage fields.",
+        "what_it_is": "Public charging ports by level (Level 2, DC fast) per district. A port charges "
+        "one vehicle at a time.",
+        "dataset": CHARGERS_DATASET,
+        "as_of": CHARGERS_AS_OF,
+        "geography": "Community district. Each charger's coordinates are placed inside the city's "
+        "district boundaries (NYC Open Data 5crt-au7u), so this is a count, not an estimate from ZIP codes.",
+        "known_limits": CHARGERS_LIMITS + [
+            "The city's PlugNYC sites (NYC Open Data kj7g-u4gp, updated Sep 9, 2026) are not added on top: "
+            "all 11 municipal lots and garages with charging sessions in 2026 are already in AFDC. "
+            "That dataset also records sessions and energy used, which no tool returns yet.",
         ],
-        "tool_status": "Not built: the data hasn't been pulled.",
+        "tool_status": "Built: public ports by level for each district, one borough or the whole city.",
     },
     {
         "name": "EV registrations",
@@ -401,6 +419,74 @@ board_requests_tool = FunctionTool(
 )
 
 
+@functools.cache
+def charger_counts():
+    """Read the files once per run of ask_agent.py, like all_requests."""
+    return chargers.load_counts()
+
+
+def add_counts(rows):
+    """A borough's or the city's total: the sum of its districts' counts."""
+    return {field: sum(row[field] for row in rows) for field in rows[0]}
+
+
+def public_chargers(district: str, borough: str) -> dict:
+    """Public ports per district for every filter given ("" means no filter), with borough totals."""
+    result = {
+        "source": f"{CHARGERS_DATASET}, placed in districts with NYC Open Data 5crt-au7u",
+        "as_of": CHARGERS_AS_OF,
+        "limits": CHARGERS_LIMITS,
+        "error": "",
+    }
+    counts = charger_counts()
+    if district and district not in counts["districts"]:
+        result["error"] = f"No community district {district!r}. {DISTRICT_CODES}"
+        return result
+    rows = [{"district": code, "borough": chargers.BOROUGH_BY_DIGIT[code[0]], **row}
+            for code, row in counts["districts"].items()
+            if (not district or code == district)
+            and (not borough or chargers.BOROUGH_BY_DIGIT[code[0]] == borough)]
+    if not rows:
+        result["error"] = f"District {district} isn't in {borough}. {DISTRICT_CODES}"
+        return result
+    result["districts"] = rows
+    if not district:  # a total over one district would only repeat it
+        names = list(dict.fromkeys(row["borough"] for row in rows))
+        result["borough_totals"] = {
+            name: add_counts([counts["districts"][row["district"]] for row in rows if row["borough"] == name])
+            for name in names}
+    if not district and not borough:
+        result["all_districts_total"] = add_counts(list(counts["districts"].values()))
+        result["parks_and_airports"] = counts["parks_and_airports"]
+    return result
+
+
+public_chargers_tool = FunctionTool(
+    name="public_chargers",
+    description="Count public EV charging ports by community district: Level 2, DC fast, and both "
+    "together, plus ports planned or temporarily closed. Returns one district, a borough's districts "
+    "with the borough total, or all 59 districts with every total. Counts only: no sites or addresses.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "district": {
+                "type": "string",
+                "description": "Three-digit community district code: borough digit (1 Manhattan, 2 Bronx, "
+                "3 Brooklyn, 4 Queens, 5 Staten Island), then district number, such as 207; "
+                "an empty string for all districts",
+            },
+            "borough": {
+                "type": "string", "enum": [*BOROUGH_NAMES, ""],
+                "description": "An empty string for all boroughs",
+            },
+        },
+        "required": ["district", "borough"],
+        "additionalProperties": False,
+    },
+    strict=True,
+)
+
+
 describe_data_tool = FunctionTool(
     name="describe_data",
     description="List every data source: what it is, its dataset, its as-of date, its geography, "
@@ -416,6 +502,6 @@ describe_data_tool = FunctionTool(
 )
 
 # What create_agent.py sends to Foundry, and what ask_agent.py runs. Keep the two in step.
-TOOL_DEFINITIONS = [describe_data_tool, classify_request_tool, board_requests_tool]
+TOOL_DEFINITIONS = [describe_data_tool, classify_request_tool, board_requests_tool, public_chargers_tool]
 TOOL_FUNCTIONS = {"describe_data": describe_data, "classify_request": classify_request,
-                  "board_requests": board_requests}
+                  "board_requests": board_requests, "public_chargers": public_chargers}
