@@ -137,6 +137,9 @@ def test_hand_check_text_agrees_with_the_saved_labels():
     assert "12 of the 27 distinct texts" in agent_tools.HAND_CHECK
     assert f"({len(right) / len(model_ev):.0%})" in agent_tools.HAND_CHECK
     assert "None of 10 other texts" in agent_tools.HAND_CHECK
+    # The agent once reported the all-years 12 as FY2027's count (question 6, Dec 22), so the text says both.
+    assert "12 are a count across all fiscal years" in agent_tools.HAND_CHECK
+    assert "FY2027 alone has 6 of them, from 6 districts" in agent_tools.HAND_CHECK
 
 
 def test_every_tool_definition_has_a_function():

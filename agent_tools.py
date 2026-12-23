@@ -16,7 +16,7 @@ from azure.ai.projects.models import FunctionTool
 
 import classify
 
-WRITTEN_ON = "2026-12-21"  # the date describe_data's text was last checked against the handoff
+WRITTEN_ON = "2026-12-22"  # the date describe_data's text was last checked against the handoff
 
 # Every entry in SOURCES has exactly these fields (tests/test_agent_tools.py checks it).
 SOURCE_FIELDS = {"name", "tool", "what_it_is", "dataset", "as_of", "geography", "known_limits", "tool_status"}
@@ -31,7 +31,9 @@ PIPELINE_STATUS = ("The labeling pipeline has run on the full requests file (95,
 # checks these numbers against labels/hand_check_labels.csv.
 HAND_CHECK = ("Hand-check of the full run (Dec 21, 2026): 12 of the 27 distinct texts the model labeled "
               "ev_charging really ask for EV charging for road vehicles (44%), so a model's ev_charging "
-              "label needs a person's check. None of 10 other texts picked by keyword was a missed EV request.")
+              "label needs a person's check. The 12 are a count across all fiscal years (they appear in "
+              "FY2023-FY2027, from 9 districts); FY2027 alone has 6 of them, from 6 districts. "
+              "None of 10 other texts picked by keyword was a missed EV request.")
 
 SOURCES = [
     {
