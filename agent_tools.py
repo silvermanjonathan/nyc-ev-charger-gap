@@ -5,15 +5,18 @@ Each tool has two halves:
 - a FunctionTool, which tells the agent the function's name, what it does,
   and its arguments. create_agent.py sends these to Foundry.
 
-Built so far: describe_data and classify_request. The other five tools in the
+Built so far: describe_data, classify_request and board_requests. The other four tools in the
 agent spec get added here, one at a time, as their data is ready.
 """
+
+import csv
+import functools
 
 from azure.ai.projects.models import FunctionTool
 
 import classify
 
-WRITTEN_ON = "2026-11-08"  # the date describe_data's text was last checked against the handoff
+WRITTEN_ON = "2026-12-21"  # the date describe_data's text was last checked against the handoff
 
 # Every entry in SOURCES has exactly these fields (tests/test_agent_tools.py checks it).
 SOURCE_FIELDS = {"name", "tool", "what_it_is", "dataset", "as_of", "geography", "known_limits", "tool_status"}
@@ -22,8 +25,13 @@ SOURCE_FIELDS = {"name", "tool", "what_it_is", "dataset", "as_of", "geography", 
 # "34 and then 35" into "35 of 35"; a test checks these numbers against the files in results/.
 DEV_SET_CHECK = ("Prompt v2 on the 35 hand-labeled dev requests (Nov 5, 2026): labels 34 of 35 right in "
                  "the first run, 35 of 35 in the rerun; parking flags 35 of 35 both times.")
-PIPELINE_STATUS = ("The labeling pipeline has run only on the 35 dev requests; "
-                   "the full requests file hasn't been labeled yet.")
+PIPELINE_STATUS = ("The labeling pipeline has run on the full requests file (95,389 rows, finished "
+                   "Nov 11, 2026). One text (6 rows) has no label: Azure's content filter blocked it.")
+# The Dec 21 hand-check: Jonathan labeled 37 texts without seeing the model's answers. A test
+# checks these numbers against labels/hand_check_labels.csv.
+HAND_CHECK = ("Hand-check of the full run (Dec 21, 2026): 12 of the 27 distinct texts the model labeled "
+              "ev_charging really ask for EV charging for road vehicles (44%), so a model's ev_charging "
+              "label needs a person's check. None of 10 other texts picked by keyword was a missed EV request.")
 
 SOURCES = [
     {
@@ -37,19 +45,25 @@ SOURCES = [
         "2 Brooklyn, 3 Manhattan, 4 Queens, 5 Staten Island; checked Nov 7 against board counts "
         "and borough names in the request text), unlike the district codes the tools use.",
         "known_limits": [
-            "Evidence of what boards asked for, not a measure of demand. About 8 of 3,794 distinct "
-            "FY2027 request texts are about EV charging (keyword count), from 7 of 59 districts: "
+            "Evidence of what boards asked for, not a measure of demand. Of 3,794 distinct "
+            "FY2027 request texts, 6 are confirmed as asking for EV charging, from 6 of 59 districts: "
             "too few to rank districts by.",
             "The same text often repeats across fiscal years, so requests are counted by distinct text.",
-            "Two FY2027 publications (20260630 and 20270217) carry different agency responses.",
+            HAND_CHECK + " board_requests returns only those 12 as ev_charging. An EV request that the "
+            "model missed and the keywords didn't catch wouldn't show up.",
+            "Labels other than ev_charging are the model's and haven't been checked on the full file, "
+            "except the hand-checked texts.",
+            "Two FY2027 publications (20260630 and 20270217) carry different agency responses. "
+            "20270217 is later than the download date, so the name is probably a typo for Feb 17, 2026; "
+            "its responses are listed first, as the earliest FY2027 answers.",
             "Council district is filled in for only 2,447 of the 95,389 rows, and the coordinates "
             "can't stand in for it because they're wrong for Manhattan, Brooklyn and the Bronx, so "
             "there are no answers by council district.",
             "Latitude, longitude and NTA are wrong for Manhattan, Brooklyn and the Bronx, so there are "
             "no answers by neighborhood or coordinates.",
         ],
-        "tool_status": "Not built: requests can't be searched or quoted yet. Labels exist only for "
-        "the 35 hand-labeled dev requests; the full labeling run hasn't been done.",
+        "tool_status": "Built: finds requests by district or borough, label, fiscal year and parking flag, "
+        "with the agencies' responses.",
     },
     {
         "name": "Public chargers",
@@ -116,6 +130,7 @@ SOURCES = [
         "geography": "One request at a time; no geography.",
         "known_limits": [
             DEV_SET_CHECK + " 35 requests is a small test.",
+            HAND_CHECK,
             "A model's label, not a person's.",
             "Tested only on requests that came with the board's explanation; text pasted without "
             "its request category hasn't been tested.",
@@ -188,6 +203,7 @@ def classify_request(explanation: str, request_category: str) -> dict:
         "from_cache": result["from_cache"],
         "error": result["error"],
         "dev_set_check": DEV_SET_CHECK,
+        "hand_check": HAND_CHECK,
         "pipeline_status": PIPELINE_STATUS,
     }
 
@@ -217,6 +233,172 @@ classify_request_tool = FunctionTool(
 )
 
 
+LABELS_PATH = classify.ROOT / "data" / "all_v2.csv"  # written by `classify.py all`; git-ignored
+HAND_CHECK_PATH = classify.ROOT / "labels" / "hand_check_labels.csv"
+LABELS = ["ev_charging", "parking_or_curb", "clean_air", "other"]
+
+# The requests file numbers boroughs alphabetically; the tools use the city's codes.
+# File's digit: (borough name, city code digit).
+BOROUGHS = {"1": ("Bronx", "2"), "2": ("Brooklyn", "3"), "3": ("Manhattan", "1"),
+            "4": ("Queens", "4"), "5": ("Staten Island", "5")}
+BOROUGH_NAMES = [name for name, _ in BOROUGHS.values()]
+FISCAL_YEARS = [str(year) for year in range(2019, 2028)]
+# This publication name is a date after the file was downloaded (Oct 30, 2026). Its rows are FY2027
+# requests with the agencies' first answers, so it's probably Feb 17, 2026. It is sorted and given a
+# fiscal year as that date, but always reported under the name in the file.
+MISDATED = {"20270217": "20260217"}
+MAX_REQUESTS = 20  # a district can have hundreds of texts; this caps what the agent has to read
+
+
+def publication_date(publication):
+    return MISDATED.get(publication, publication)
+
+
+def publication_fiscal_year(publication):
+    """A cycle's publications come out in the calendar year before its fiscal year. The tracking code
+    also holds a year, but 446 rows in each FY2025 publication carry 2022 there, so it isn't used."""
+    return str(int(publication_date(publication)[:4]) + 1)
+
+
+def read_hand_labels(path):
+    """{model input: (label, parking_concern)} for the texts Jonathan labeled on Dec 21, 2026."""
+    with open(path, newline="", encoding="utf-8") as f:
+        return {classify.model_input(r["request"], r["explanation"]): (r["label"], r["parking_concern"])
+                for r in csv.DictReader(f)}
+
+
+def final_label(text, model_label, model_flag, hand_labels):
+    """(label, parking_concern, who decided). A person's label always beats the model's, and the
+    model's ev_charging is never passed on by itself: only 12 of its 27 were right."""
+    if text in hand_labels:
+        return *hand_labels[text], "hand-checked"
+    if model_label == "ev_charging" or not model_label:
+        return "unlabeled", "", "none"
+    return model_label, model_flag, "model"
+
+
+def load_requests(raw_path, labels_path, hand_check_path):
+    """One entry per distinct text per district, with every register row that carried it."""
+    hand_labels = read_hand_labels(hand_check_path)
+    with open(labels_path, newline="", encoding="utf-8") as f:
+        model = {(r["publication"], r["tracking_code"]): (r["pred_label"], r["pred_parking_concern"])
+                 for r in csv.DictReader(f)}
+    entries = {}
+    for row in classify.read_raw(raw_path):
+        text = classify.model_input(row["Request"], row["Explanation"])
+        borough, digit = BOROUGHS[row["Borough"]]
+        district = f"{digit}{int(row['Community Board']):02d}"
+        if (district, text) not in entries:
+            # A register row with no label row stops here with a KeyError: the two files don't match.
+            label, flag, decided_by = final_label(
+                text, *model[row["Publication"], row["Tracking Code"]], hand_labels)
+            entries[district, text] = {
+                "district": district, "borough": borough,
+                "category": classify.normalize(row["Request"]),
+                "text": classify.normalize(row["Explanation"]),
+                "label": label, "parking_concern": flag, "label_from": decided_by, "rows": []}
+        entries[district, text]["rows"].append({
+            "publication": row["Publication"], "agency": classify.normalize(row["Responsible Agency"]),
+            "response": classify.normalize(row["Response"])})
+    for entry in entries.values():
+        entry["rows"].sort(key=lambda r: publication_date(r["publication"]))
+    return list(entries.values())
+
+
+@functools.cache
+def all_requests():
+    """Read the files once per run of ask_agent.py, however many times the agent calls the tool."""
+    return load_requests(classify.RAW_PATH, LABELS_PATH, HAND_CHECK_PATH)
+
+
+def group_responses(rows):
+    """Publications that carried the same agency and answer share one entry, oldest first."""
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["agency"], r["response"]), []).append(r["publication"])
+    return [{"publications": pubs, "agency": agency, "response": response}
+            for (agency, response), pubs in groups.items()]
+
+
+def board_requests(district: str, borough: str, label: str, fiscal_year: str,
+                   parking_concern: str) -> dict:
+    """Distinct request texts that match every filter given ("" means no filter), newest first."""
+    result = {
+        "source": "Register of Community Board Budget Requests, NYC Open Data vn4m-mk4t. Labels: "
+        f"{classify.DEPLOYMENT} with frozen prompt v2, replaced by a person's label where one exists",
+        "as_of": "Register downloaded Oct 30, 2026; labels finished Nov 11, 2026; hand-check Dec 21, 2026",
+        "label_check": HAND_CHECK + " Only the 12 are returned as ev_charging. Other labels are the "
+        "model's unless label_from says hand-checked.",
+        "error": "",
+    }
+    requests = all_requests()
+    if district and district not in {r["district"] for r in requests}:
+        result["error"] = f"No district {district!r} in the requests file. {DISTRICT_CODES}"
+        return result
+
+    def in_year(row):
+        return not fiscal_year or publication_fiscal_year(row["publication"]) == fiscal_year
+
+    matches = [r for r in requests
+               if (not district or r["district"] == district)
+               and (not borough or r["borough"] == borough)
+               and (not label or r["label"] == label)
+               and (not parking_concern or r["parking_concern"] == parking_concern)
+               and any(in_year(row) for row in r["rows"])]
+    matches.sort(key=lambda r: r["district"])
+    matches.sort(key=lambda r: publication_date(r["rows"][-1]["publication"]), reverse=True)
+
+    result["matching_texts"] = len(matches)
+    result["matching_districts"] = len({r["district"] for r in matches})
+    result["returned_texts"] = min(len(matches), MAX_REQUESTS)
+    result["requests"] = [{
+        **{field: value for field, value in r.items() if field != "rows"},
+        "fiscal_years": sorted({publication_fiscal_year(row["publication"]) for row in r["rows"]}),
+        "responses": group_responses([row for row in r["rows"] if in_year(row)]),
+    } for r in matches[:MAX_REQUESTS]]
+    return result
+
+
+board_requests_tool = FunctionTool(
+    name="board_requests",
+    description="Find community board budget requests by district or borough, label, fiscal year and "
+    "parking flag. Returns each distinct text once per district, in the board's words, with its label, "
+    "every fiscal year it appeared, and the agency's response by publication. ev_charging returns only "
+    f"requests a person confirmed. Returns at most {MAX_REQUESTS} texts and says how many matched.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "district": {
+                "type": "string",
+                "description": "Three-digit community district code: borough digit (1 Manhattan, 2 Bronx, "
+                "3 Brooklyn, 4 Queens, 5 Staten Island), then district number, such as 207; "
+                "an empty string for all districts",
+            },
+            "borough": {
+                "type": "string", "enum": [*BOROUGH_NAMES, ""],
+                "description": "An empty string for all boroughs",
+            },
+            "label": {
+                "type": "string", "enum": [*LABELS, ""],
+                "description": "What the request mainly asks for; an empty string for any label",
+            },
+            "fiscal_year": {
+                "type": "string", "enum": [*FISCAL_YEARS, ""],
+                "description": "Such as 2027 for FY2027; an empty string for all years",
+            },
+            "parking_concern": {
+                "type": "string", "enum": ["yes", "no", ""],
+                "description": "yes for requests that raise parking or curb space as a need or a "
+                "problem; an empty string for either",
+            },
+        },
+        "required": ["district", "borough", "label", "fiscal_year", "parking_concern"],
+        "additionalProperties": False,
+    },
+    strict=True,
+)
+
+
 describe_data_tool = FunctionTool(
     name="describe_data",
     description="List every data source: what it is, its dataset, its as-of date, its geography, "
@@ -232,5 +414,6 @@ describe_data_tool = FunctionTool(
 )
 
 # What create_agent.py sends to Foundry, and what ask_agent.py runs. Keep the two in step.
-TOOL_DEFINITIONS = [describe_data_tool, classify_request_tool]
-TOOL_FUNCTIONS = {"describe_data": describe_data, "classify_request": classify_request}
+TOOL_DEFINITIONS = [describe_data_tool, classify_request_tool, board_requests_tool]
+TOOL_FUNCTIONS = {"describe_data": describe_data, "classify_request": classify_request,
+                  "board_requests": board_requests}
