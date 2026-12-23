@@ -303,6 +303,17 @@ def test_closed_planned_and_private_ports_stay_out_of_the_total(charger_files):
     assert row["ports"] == row["listings"] == 0
 
 
+def test_a_district_with_only_planned_ports_is_listed_as_having_none(charger_files):
+    path = agent_tools.chargers.stations_path()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["fuel_stations"] = [s for s in data["fuel_stations"] if not (s["longitude"] == 2.5 and s["status_code"] == "E")]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    result = agent_tools.public_chargers("", "Bronx")
+    assert result["districts_with_no_open_ports"] == ["205", "206"]
+    assert result["districts"][0]["ports_planned"] == 20
+    assert "districts_with_no_open_ports" not in agent_tools.public_chargers("205", "")
+
+
 def test_borough_totals_add_up_the_districts(charger_files):
     result = agent_tools.public_chargers("", "Manhattan")
     assert [row["district"] for row in result["districts"]] == ["101", "102"]

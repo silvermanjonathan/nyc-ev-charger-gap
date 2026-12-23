@@ -450,7 +450,9 @@ def public_chargers(district: str, borough: str) -> dict:
         result["error"] = f"District {district} isn't in {borough}. {DISTRICT_CODES}"
         return result
     result["districts"] = rows
-    if not district:  # a total over one district would only repeat it
+    if not district:  # a list or total over one district would only repeat it
+        # Listed here because the agent, reading 59 rows, left out 205: no open ports, but 20 planned.
+        result["districts_with_no_open_ports"] = [row["district"] for row in rows if row["ports"] == 0]
         names = list(dict.fromkeys(row["borough"] for row in rows))
         result["borough_totals"] = {
             name: add_counts([counts["districts"][row["district"]] for row in rows if row["borough"] == name])
@@ -465,7 +467,7 @@ public_chargers_tool = FunctionTool(
     name="public_chargers",
     description="Count public EV charging ports by community district: Level 2, DC fast, and both "
     "together, plus ports planned or temporarily closed. Returns one district, a borough's districts "
-    "with the borough total, or all 59 districts with every total. Counts only: no sites or addresses.",
+    "with the borough total, or all 59 districts with every total, and lists the districts with no open ports. Counts only: no sites or addresses.",
     parameters={
         "type": "object",
         "properties": {
