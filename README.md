@@ -14,7 +14,7 @@ Week 1: repo set up and source data identified.
 
 ## Data
 - Register of Community Board Budget Requests, NYC Open Data (vn4m-mk4t)
-- Electric vehicle charging stations, data.ny.gov (7rrd-248n)
+- Electric vehicle charging stations, US DOE Alternative Fuels Data Center (download with `python chargers.py --download`)
 - Community District boundaries, NYC Open Data (5crt-au7u)
 
-The data is not committed. Download the CSVs into the `data/` folder.
+The data is not committed. Download the budget-request CSV into the `data/` folder; `chargers.py --download` saves the other two files there.
