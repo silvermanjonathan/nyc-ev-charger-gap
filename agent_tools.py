@@ -467,7 +467,7 @@ public_chargers_tool = FunctionTool(
     name="public_chargers",
     description="Count public EV charging ports by community district: Level 2, DC fast, and both "
     "together, plus ports planned or temporarily closed. Returns one district, a borough's districts "
-    "with the borough total, or all 59 districts with every total, and lists the districts with no open ports. Counts only: no sites or addresses.",
+    "with the borough total, or all 59 districts with every total. Counts only: no sites or addresses.",
     parameters={
         "type": "object",
         "properties": {
