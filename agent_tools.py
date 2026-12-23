@@ -450,7 +450,9 @@ def public_chargers(district: str, borough: str) -> dict:
         result["error"] = f"District {district} isn't in {borough}. {DISTRICT_CODES}"
         return result
     result["districts"] = rows
-    if not district:  # a total over one district would only repeat it
+    if not district:  # a list or total over one district would only repeat it
+        # Listed here because the agent, reading 59 rows, left out 205: no open ports, but 20 planned.
+        result["districts_with_no_open_ports"] = [row["district"] for row in rows if row["ports"] == 0]
         names = list(dict.fromkeys(row["borough"] for row in rows))
         result["borough_totals"] = {
             name: add_counts([counts["districts"][row["district"]] for row in rows if row["borough"] == name])
