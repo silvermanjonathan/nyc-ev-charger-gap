@@ -5,8 +5,9 @@ Each tool has two halves:
 - a FunctionTool, which tells the agent the function's name, what it does,
   and its arguments. create_agent.py sends these to Foundry.
 
-Built so far: describe_data, classify_request, board_requests and public_chargers. The other
-three tools in the agent spec get added here, one at a time, as their data is ready.
+Built so far: describe_data, classify_request, board_requests, public_chargers and
+ev_registrations. The other two tools in the agent spec get added here, one at a time, as their
+data is ready.
 """
 
 import csv
@@ -16,8 +17,9 @@ from azure.ai.projects.models import FunctionTool
 
 import chargers
 import classify
+import registrations
 
-WRITTEN_ON = "2026-12-22"  # the date describe_data's text was last checked against the handoff
+WRITTEN_ON = "2026-12-25"  # the date describe_data's text was last checked against the handoff
 
 # Every entry in SOURCES has exactly these fields (tests/test_agent_tools.py checks it).
 SOURCE_FIELDS = {"name", "tool", "what_it_is", "dataset", "as_of", "geography", "known_limits", "tool_status"}
@@ -50,6 +52,31 @@ CHARGERS_LIMITS = [
     "Private stations are left out.",
     "Ports in large parks and airports are outside every community district, so they're in no "
     "district's or borough's count.",
+]
+
+EVS_DATASET = "NYS DMV vehicle registrations, data.ny.gov w4pv-hbkt"
+EVS_AS_OF = (f"State file updated {registrations.DMV_UPDATED:%b %-d, %Y}; "
+             f"downloaded {registrations.SNAPSHOT:%b %-d, %Y}")
+# Checked against the Dec 25, 2026 download.
+EVS_LIMITS = [
+    "Battery-electric vehicles only. The state records plug-in hybrids as gas (of 3,951 Prius "
+    "Primes with one VIN prefix, 11 are listed as electric), so they can't be counted from this file.",
+    "Estimates, not counts: the state gives a ZIP code, not an address. A ZIP that crosses district "
+    "lines has its EVs shared out by where its homes are (city PLUTO tax-lot data, 64uk-42ks, "
+    f"version {registrations.PLUTO_VERSION}). percent_from_split_zips says how much of a district's "
+    "personal count comes from such ZIPs.",
+    "rough_estimate is true for the five districts whose personal count would change by more than 20% "
+    "if ZIPs were shared out by tax lots instead of homes. It's false for the other 54, even where "
+    "percent_from_split_zips is high.",
+    "Sharing by homes assumes every home in a ZIP is equally likely to have an EV. Where a ZIP mixes "
+    "houses and apartment towers, the towers' district is probably overcounted.",
+    "personal_evs is the one to compare districts by. for_hire_evs (taxi and livery plates) and "
+    "fleet_evs (government, commercial, bus and rental plates) are at the owner's registered address, "
+    "often a company's: about 3,200 for-hire EVs are in district 305 because 3,167 are registered in "
+    "one ZIP code, 11208, most of them Fiskers, which looks like one leasing company's fleet.",
+    "Counts only people who already own an EV; few chargers can mean few EVs. A car registered "
+    "outside the city, or parked away from its registered address, isn't counted where it charges.",
+    "Motorcycles, mopeds and boats are left out.",
 ]
 
 SOURCES = [
@@ -103,15 +130,13 @@ SOURCES = [
     {
         "name": "EV registrations",
         "tool": "ev_registrations",
-        "what_it_is": "Battery-electric and plug-in hybrid vehicles registered per district.",
-        "dataset": "NYS DMV vehicle registrations, data.ny.gov w4pv-hbkt",
-        "as_of": "Updated Nov 3, 2026 (dataset page, checked Nov 5)",
-        "geography": "ZIP code. Needs a ZIP-to-district crosswalk, so district counts will be estimates.",
-        "known_limits": [
-            "Counts only people who already own an EV; few chargers can mean few EVs.",
-            "The fuel-type values haven't been checked yet.",
-        ],
-        "tool_status": "Not built: fuel-type check and ZIP-to-district crosswalk not done.",
+        "what_it_is": "Battery-electric vehicles registered in the city, estimated per district: "
+        "personal, for-hire and fleet.",
+        "dataset": EVS_DATASET,
+        "as_of": EVS_AS_OF,
+        "geography": "Community district, estimated from ZIP codes by where each ZIP's homes are.",
+        "known_limits": EVS_LIMITS,
+        "tool_status": "Built: estimated EVs for each district, one borough or the whole city.",
     },
     {
         "name": "Home-charging need",
@@ -138,7 +163,7 @@ SOURCES = [
             "What 'underserved' means isn't decided yet: registered EVs per public port, or "
             "car-owning households likely without home charging per public port.",
         ],
-        "tool_status": "Not built: waits on the three tools above and the 'underserved' decision.",
+        "tool_status": "Not built: waits on home_charging_need and the 'underserved' decision.",
     },
     {
         "name": "Request classifier",
@@ -489,6 +514,73 @@ public_chargers_tool = FunctionTool(
 )
 
 
+@functools.cache
+def ev_counts():
+    """Read the files once per run of ask_agent.py, like all_requests."""
+    return registrations.load_counts()
+
+
+def ev_registrations(district: str, borough: str) -> dict:
+    """Estimated EVs per district for every filter given ("" means no filter), with borough totals."""
+    result = {
+        "source": f"{EVS_DATASET}; ZIP codes shared among districts by homes in PLUTO, NYC Open Data 64uk-42ks",
+        "as_of": EVS_AS_OF,
+        "limits": EVS_LIMITS,
+        "error": "",
+    }
+    counts = ev_counts()
+    if district and district not in counts["districts"]:
+        result["error"] = f"No community district {district!r}. {DISTRICT_CODES}"
+        return result
+    rows = [{"district": code, "borough": chargers.BOROUGH_BY_DIGIT[code[0]], **row}
+            for code, row in counts["districts"].items()
+            if (not district or code == district)
+            and (not borough or chargers.BOROUGH_BY_DIGIT[code[0]] == borough)]
+    if not rows:
+        result["error"] = f"District {district} isn't in {borough}. {DISTRICT_CODES}"
+        return result
+    result["districts"] = rows
+
+    def total(some_rows):  # the other two fields can't be added up
+        return add_counts([{which: row[which] for which in registrations.KINDS} for row in some_rows])
+
+    if not district:
+        names = list(dict.fromkeys(row["borough"] for row in rows))
+        result["borough_totals"] = {name: total([row for row in rows if row["borough"] == name])
+                                    for name in names}
+    if not district and not borough:
+        result["all_districts_total"] = total(rows)
+        # City vehicles whose ZIP is a PO box, an airport or outside the city.
+        result["not_placed_in_a_district"] = counts["not_placed"]
+    return result
+
+
+ev_registrations_tool = FunctionTool(
+    name="ev_registrations",
+    description="Estimate the battery-electric vehicles registered in each community district: personal, "
+    "for-hire (taxi and livery) and fleet, separately. Plug-in hybrids aren't included. Returns one "
+    "district, a borough's districts with the borough total, or all 59 districts with every total.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "district": {
+                "type": "string",
+                "description": "Three-digit community district code: borough digit (1 Manhattan, 2 Bronx, "
+                "3 Brooklyn, 4 Queens, 5 Staten Island), then district number, such as 207; "
+                "an empty string for all districts",
+            },
+            "borough": {
+                "type": "string", "enum": [*BOROUGH_NAMES, ""],
+                "description": "An empty string for all boroughs",
+            },
+        },
+        "required": ["district", "borough"],
+        "additionalProperties": False,
+    },
+    strict=True,
+)
+
+
 describe_data_tool = FunctionTool(
     name="describe_data",
     description="List every data source: what it is, its dataset, its as-of date, its geography, "
@@ -504,6 +596,8 @@ describe_data_tool = FunctionTool(
 )
 
 # What create_agent.py sends to Foundry, and what ask_agent.py runs. Keep the two in step.
-TOOL_DEFINITIONS = [describe_data_tool, classify_request_tool, board_requests_tool, public_chargers_tool]
+TOOL_DEFINITIONS = [describe_data_tool, classify_request_tool, board_requests_tool, public_chargers_tool,
+                    ev_registrations_tool]
 TOOL_FUNCTIONS = {"describe_data": describe_data, "classify_request": classify_request,
-                  "board_requests": board_requests, "public_chargers": public_chargers}
+                  "board_requests": board_requests, "public_chargers": public_chargers,
+                  "ev_registrations": ev_registrations}
