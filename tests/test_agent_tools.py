@@ -375,6 +375,13 @@ def test_a_split_zips_evs_are_shared_by_homes(ev_files):
     assert result["source"] and result["as_of"] and not result["error"]
 
 
+def test_only_districts_that_depend_on_the_split_method_are_called_rough(ev_files):
+    # Version 11 read a list of rough districts in the limits and called 316 one of them, so each row says it.
+    rough = {row["district"]: row["rough_estimate"] for row in agent_tools.ev_registrations("", "")["districts"]}
+    # By lots, 10001 would split evenly: 101 drops from 75 to 50. 10003 is shared by lots either way.
+    assert rough == {"101": True, "102": True, "201": False, "202": False}
+
+
 def test_for_hire_and_fleet_evs_are_counted_apart_and_motorcycles_not_at_all(ev_files):
     [row] = agent_tools.ev_registrations("102", "")["districts"]
     assert (row["personal_evs"], row["for_hire_evs"], row["fleet_evs"]) == (35, 40, 7)

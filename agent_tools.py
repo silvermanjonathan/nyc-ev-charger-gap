@@ -65,8 +65,9 @@ EVS_LIMITS = [
     "lines has its EVs shared out by where its homes are (city PLUTO tax-lot data, 64uk-42ks, "
     f"version {registrations.PLUTO_VERSION}). percent_from_split_zips says how much of a district's "
     "personal count comes from such ZIPs.",
-    "Sharing by tax lots instead of homes changes 51 of the 59 personal counts by 15% or less, but "
-    "105 by +58%, 212 by +27%, 313 by -27%, 109 by -24% and 106 by -23%: treat those five as rough.",
+    "rough_estimate is true for the five districts whose personal count would change by more than 20% "
+    "if ZIPs were shared out by tax lots instead of homes. It's false for the other 54, even where "
+    "percent_from_split_zips is high.",
     "Sharing by homes assumes every home in a ZIP is equally likely to have an EV. Where a ZIP mixes "
     "houses and apartment towers, the towers' district is probably overcounted.",
     "personal_evs is the one to compare districts by. for_hire_evs (taxi and livery plates) and "
@@ -540,7 +541,7 @@ def ev_registrations(district: str, borough: str) -> dict:
         return result
     result["districts"] = rows
 
-    def total(some_rows):  # percent_from_split_zips can't be added up
+    def total(some_rows):  # the other two fields can't be added up
         return add_counts([{which: row[which] for which in registrations.KINDS} for row in some_rows])
 
     if not district:

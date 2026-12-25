@@ -40,6 +40,7 @@ FLEET = {"PSD", "STA",                                       # city and state go
 NOT_CARS = {"MOT", "HSM", "ORM", "MCD", "LMA", "LMB", "LMC", "ATV", "LUA"}  # motorcycles, mopeds, ATVs, carts
 
 SPLIT_ZIP = 0.95  # a ZIP is split when no single district has this share of its homes
+ROUGH = 0.20      # an estimate is rough when sharing by tax lots instead of homes moves it more than this
 
 
 def registrations_path(day=SNAPSHOT):
@@ -89,9 +90,10 @@ def kind(registration_class):
 KINDS = ["personal_evs", "for_hire_evs", "fleet_evs"]
 
 
-def zip_shares(rows):
+def zip_shares(rows, by_lots=False):
     """{ZIP: {district: share}}, by homes. A ZIP with no homes (an office tower, say) is shared by
-    tax lots instead. Parks and airports get nothing: nobody's car lives there."""
+    tax lots instead, and by_lots shares every ZIP that way. Parks and airports get nothing:
+    nobody's car lives there."""
     homes, lots = defaultdict(Counter), defaultdict(Counter)
     for row in rows:
         if row.get("zipcode") and row.get("cd") and chargers.is_district(row["cd"]):
@@ -99,7 +101,7 @@ def zip_shares(rows):
             lots[row["zipcode"]][row["cd"]] += int(row["lots"])
     shares = {}
     for zip_code in homes:
-        weights = homes[zip_code] if sum(homes[zip_code].values()) else lots[zip_code]
+        weights = lots[zip_code] if by_lots or not sum(homes[zip_code].values()) else homes[zip_code]
         total = sum(weights.values())
         shares[zip_code] = {code: weight / total for code, weight in weights.items() if weight}
     return shares
@@ -112,9 +114,10 @@ def load_counts(registrations_file=None, homes_file=None):
     check keeps out Nassau cars in ZIP codes that cross the city line (11040 has 1,600 of them).
     """
     vehicles = json.loads(Path(registrations_file or registrations_path()).read_text(encoding="utf-8"))
-    shares = zip_shares(json.loads(Path(homes_file or homes_path()).read_text(encoding="utf-8")))
+    homes = json.loads(Path(homes_file or homes_path()).read_text(encoding="utf-8"))
+    shares, lot_shares = zip_shares(homes), zip_shares(homes, by_lots=True)
     counts = {code: Counter() for code in sorted({code for split in shares.values() for code in split})}
-    from_split_zips, not_placed = Counter(), Counter()
+    from_split_zips, by_lots, not_placed = Counter(), Counter(), Counter()
     for row in vehicles:
         which = kind(row["registration_class"])
         if row.get("county") not in NYC_COUNTIES or not which:
@@ -127,10 +130,14 @@ def load_counts(registrations_file=None, homes_file=None):
             counts[code][which] += number * share
             if which == "personal_evs" and max(split.values()) < SPLIT_ZIP:
                 from_split_zips[code] += number * share
+        if which == "personal_evs":
+            for code, share in lot_shares[row["zip"]].items():
+                by_lots[code] += number * share
     return {
         "districts": {code: {
             **{which: round(found[which]) for which in KINDS},
             "percent_from_split_zips": round(100 * from_split_zips[code] / (found["personal_evs"] or 1)),
+            "rough_estimate": abs(by_lots[code] - found["personal_evs"]) > ROUGH * found["personal_evs"],
         } for code, found in counts.items()},
         "not_placed": {which: not_placed[which] for which in KINDS},
     }
