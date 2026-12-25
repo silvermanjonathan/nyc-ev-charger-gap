@@ -332,3 +332,73 @@ def test_public_chargers_definition_matches_the_function():
     schema = agent_tools.public_chargers_tool.parameters
     args = inspect.signature(agent_tools.public_chargers).parameters
     assert list(args) == list(schema["properties"]) == schema["required"]
+
+
+# ---------- ev_registrations ----------
+
+@pytest.fixture
+def ev_files(tmp_path, monkeypatch):
+    """ZIP 10001 is 3/4 in district 101 and 1/4 in 102; 10002 is all 102; 10003 has no homes; 11430 is an airport."""
+    def homes(zip_code, district, count, lots="10"):
+        return {"zipcode": zip_code, "cd": district, "version": "test", "homes": count, "lots": lots}
+
+    def vehicles(zip_code, count, registration_class="PAS", county="NEW YORK"):
+        return {"zip": zip_code, "county": county, "registration_class": registration_class, "vehicles": count}
+
+    monkeypatch.setattr(agent_tools.chargers, "DATA_DIR", tmp_path)
+    agent_tools.registrations.homes_path().write_text(json.dumps([
+        homes("10001", "101", "300"), homes("10001", "102", "100"), homes("10002", "102", "50"),
+        homes("10001", "164", "0"),                                  # a park
+        homes("10003", "201", "0", lots="4"), homes("10003", "202", "0", lots="1"),
+        homes("11430", "483", "0"),                                  # an airport
+        {"cd": "101", "version": "test", "homes": "5", "lots": "1"},  # PLUTO leaves some ZIPs empty
+    ]), encoding="utf-8")
+    agent_tools.registrations.registrations_path().write_text(json.dumps([
+        vehicles("10001", "80"), vehicles("10001", "20", "SRF"), vehicles("10002", "10"),
+        vehicles("10002", "40", "OMT"), vehicles("10002", "7", "PSD"), vehicles("10002", "9", "MOT"),
+        vehicles("10003", "10", county="BRONX"),
+        vehicles("11430", "3", county="QUEENS"),
+        vehicles("10001", "500", county="NASSAU"),                   # a ZIP that crosses the city line
+    ]), encoding="utf-8")
+    agent_tools.ev_counts.cache_clear()
+    yield
+    agent_tools.ev_counts.cache_clear()
+
+
+def test_a_split_zips_evs_are_shared_by_homes(ev_files):
+    result = agent_tools.ev_registrations("", "")
+    personal = {row["district"]: row["personal_evs"] for row in result["districts"]}
+    # 101 gets 3/4 of 10001's 100; 102 the rest and 10002's 10. 10003 has no homes, so it goes by lots.
+    assert personal == {"101": 75, "102": 35, "201": 8, "202": 2}
+    assert {row["district"]: row["percent_from_split_zips"] for row in result["districts"]} == {
+        "101": 100, "102": 71, "201": 100, "202": 100}
+    assert result["source"] and result["as_of"] and not result["error"]
+
+
+def test_for_hire_and_fleet_evs_are_counted_apart_and_motorcycles_not_at_all(ev_files):
+    [row] = agent_tools.ev_registrations("102", "")["districts"]
+    assert (row["personal_evs"], row["for_hire_evs"], row["fleet_evs"]) == (35, 40, 7)
+
+
+def test_ev_totals_leave_out_other_counties_and_report_what_has_no_district(ev_files):
+    result = agent_tools.ev_registrations("", "")
+    assert result["borough_totals"]["Manhattan"] == {"personal_evs": 110, "for_hire_evs": 40, "fleet_evs": 7}
+    assert result["all_districts_total"]["personal_evs"] == 120
+    assert result["not_placed_in_a_district"]["personal_evs"] == 3  # the airport's
+
+
+def test_ev_registrations_rejects_a_park_and_a_district_in_the_wrong_borough(ev_files):
+    assert "164" in agent_tools.ev_registrations("164", "")["error"]
+    assert "isn't in Bronx" in agent_tools.ev_registrations("101", "Bronx")["error"]
+
+
+def test_ev_registrations_definition_matches_the_function():
+    schema = agent_tools.ev_registrations_tool.parameters
+    args = inspect.signature(agent_tools.ev_registrations).parameters
+    assert list(args) == list(schema["properties"]) == schema["required"]
+
+
+def test_registration_classes_are_in_one_group_only():
+    r = agent_tools.registrations
+    assert not (r.FOR_HIRE & r.FLEET or r.FOR_HIRE & r.NOT_CARS or r.FLEET & r.NOT_CARS)
+    assert r.kind("PAS") == "personal_evs" and r.kind("OMT") == "for_hire_evs" and r.kind("MOT") is None
